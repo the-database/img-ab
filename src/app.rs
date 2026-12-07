@@ -219,8 +219,10 @@ impl App {
         match scan::add_paths(&self.session, paths) {
             Some(s) => {
                 // A drop of the other kind starts a new comparison: reset the view.
-                let replaced = s.is_folders() != self.session.is_folders();
+                let replaced = s.is_folders() != self.session.is_folders() || self.session.is_empty();
+                let old_sources = if replaced { 0 } else { self.session.sources.len() };
                 self.set_session(s, !replaced);
+                self.announce(old_sources);
             }
             None => self.toast("No images found in what was dropped"),
         }
@@ -256,6 +258,35 @@ impl App {
         }
         self.want_dirty = true;
         self.list_scroll_to = true;
+    }
+
+    /// Say what a drop did, so adding to an open comparison is never silent.
+    fn announce(&mut self, old_sources: usize) {
+        let s = &self.session;
+        let n = s.sources.len();
+        let what = if s.is_folders() && s.grouping != Grouping::ByPrefix {
+            format!("{n} folder{}", if n == 1 { "" } else { "s" })
+        } else {
+            format!("{n} source{}", if n == 1 { "" } else { "s" })
+        };
+        let cmp = s.comparisons.len();
+        let mut msg = format!(
+            "{what} · {cmp} comparison{} · {}",
+            if cmp == 1 { "" } else { "s" },
+            s.grouping.label().to_lowercase()
+        );
+        if old_sources > 0 && n > old_sources {
+            let added: Vec<&str> = s.sources[old_sources..].iter().map(|x| x.name.as_str()).collect();
+            msg = format!("Added {} to the open comparison: {msg}. Press C first to start over.", added.join(", "));
+            // Warn when the new sources share nothing with the old ones.
+            let shared = s.comparisons.iter().any(|c| {
+                c.items[..old_sources].iter().any(|i| i.is_some()) && c.items[old_sources..].iter().any(|i| i.is_some())
+            });
+            if !shared {
+                msg.push_str("  Warning: the added folder has no images matching the others.");
+            }
+        }
+        self.toast(msg);
     }
 
     fn clear(&mut self) {
@@ -1362,7 +1393,7 @@ impl App {
                 ui.label(RichText::new(&c.key).monospace().color(Color32::WHITE));
             }
             if let Some(warn) = self.name_mismatch() {
-                ui.label(RichText::new("⚠ file names differ").color(Color32::from_rgb(240, 200, 80))).on_hover_text(warn);
+                ui.label(RichText::new("Warning: file names differ").color(Color32::from_rgb(240, 200, 80))).on_hover_text(warn);
             }
             ui.separator();
             let g = self.session.grouping;
@@ -1669,8 +1700,8 @@ impl App {
         while let Ok(m) = self.toast_rx.try_recv() {
             self.toast(m);
         }
-        let life = Duration::from_millis(2600);
-        self.toasts.retain(|(_, t)| t.elapsed() < life);
+        let life = |m: &str| Duration::from_millis(2600 + 45 * m.len() as u64);
+        self.toasts.retain(|(m, t)| t.elapsed() < life(m));
         if self.toasts.is_empty() {
             return;
         }
@@ -1680,7 +1711,8 @@ impl App {
             .interactable(false)
             .show(ctx, |ui| {
                 for (m, t) in self.toasts.iter().rev().take(4).rev() {
-                    let a = 1.0 - ((t.elapsed().as_secs_f32() - 2.0).max(0.0) / 0.6).min(1.0);
+                    let end = life(m).as_secs_f32();
+                    let a = 1.0 - ((t.elapsed().as_secs_f32() - (end - 0.6)).max(0.0) / 0.6).min(1.0);
                     egui::Frame::new()
                         .fill(Color32::from_black_alpha((220.0 * a) as u8))
                         .inner_margin(egui::Margin::symmetric(16, 8))
