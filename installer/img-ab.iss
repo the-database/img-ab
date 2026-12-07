@@ -58,7 +58,8 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "sendto"; Description: "Add img-ab to the &Send To menu (select images or folders, right-click, Send to > img-ab)"
-Name: "desktopicon"; Description: "Create a &desktop shortcut"; Flags: unchecked
+; Hidden when the old app had a desktop shortcut: that one is replaced anyway.
+Name: "desktopicon"; Description: "Create a &desktop shortcut"; Flags: unchecked; Check: not HadOldDesktop
 
 [Files]
 Source: "..\target\release\{#AppExe}"; DestDir: "{app}"; Flags: ignoreversion
@@ -66,7 +67,7 @@ Source: "..\target\release\{#AppExe}"; DestDir: "{app}"; Flags: ignoreversion
 [Icons]
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"
 Name: "{usersendto}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: sendto
-Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: desktopicon
+Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Check: WantDesktopIcon
 
 [Run]
 Filename: "{app}\{#AppExe}"; Description: "Start img-ab"; Flags: nowait postinstall skipifsilent
@@ -117,12 +118,22 @@ begin
   end;
 end;
 
-procedure InitializeWizard;
+function InitializeSetup: Boolean;
 begin
-  { Someone who had the old app on the desktop gets the new one there too. }
+  { Looked at before anything is removed: someone who had the old app on the
+    desktop gets the new one there too. }
   HadOldDesktopShortcut := PointsToOldApp(ExpandConstant('{userdesktop}\img-ab.lnk'));
-  if HadOldDesktopShortcut then
-    WizardSelectTasks('desktopicon');
+  Result := True;
+end;
+
+function HadOldDesktop: Boolean;
+begin
+  Result := HadOldDesktopShortcut;
+end;
+
+function WantDesktopIcon: Boolean;
+begin
+  Result := HadOldDesktopShortcut or WizardIsTaskSelected('desktopicon');
 end;
 
 procedure RemoveOldApp;
