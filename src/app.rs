@@ -1030,6 +1030,10 @@ impl App {
         let pointer = ctx.input(|i| i.pointer.hover_pos()).map(|p| (p.to_vec2() * ppp).to_pos2());
         let tile_under = pointer.and_then(|p| self.tiles_px.iter().position(|t| t.contains(p)));
         let now = ctx.input(|i| i.time);
+        // Any press on the view catches a glide at once, before a drag even starts.
+        if resp.is_pointer_button_down_on() || (ctx.input(|i| i.pointer.any_pressed()) && resp.hovered()) {
+            self.coast = None;
+        }
         if resp.drag_started() {
             self.coast = None;
             self.drag_hist.clear();
