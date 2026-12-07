@@ -21,6 +21,8 @@ rfd = "0.18.0"
 arboard = { version = "3.7.0", default-features = false, features = ["image-data"] }
 interprocess = "2.4.11"
 chrono = "0.4.45"
+ureq = "3.6.0"
+self-replace = "1.5.1"
 
 [build-dependencies]
 winresource = "0.1.34"

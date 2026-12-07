@@ -6,26 +6,31 @@ mod gpu;
 mod ipc;
 mod loader;
 mod scan;
+mod update;
 mod watch;
 
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use eframe::{egui, egui_wgpu, wgpu};
 
 fn main() -> eframe::Result {
-    let args: Vec<PathBuf> = std::env::args_os()
-        .skip(1)
-        .map(PathBuf::from)
-        .map(|p| std::path::absolute(&p).unwrap_or(p))
-        .collect();
+    let mut raw: Vec<_> = std::env::args_os().skip(1).collect();
+    // Started by a self-update: the old version may still be closing, so don't
+    // hand the paths to it, and wait for it to let go of the single-instance pipe.
+    let updated = raw.first().is_some_and(|a| a == UPDATED_FLAG);
+    if updated {
+        raw.remove(0);
+    }
+    let args: Vec<PathBuf> = raw.into_iter().map(PathBuf::from).map(|p| std::path::absolute(&p).unwrap_or(p)).collect();
 
-    if ipc::forward(&args) {
+    if !updated && ipc::forward(&args) {
         return Ok(());
     }
     let (tx, rx) = crossbeam_channel::unbounded();
     let ctx_slot = Arc::new(OnceLock::new());
-    ipc::listen(tx, ctx_slot.clone());
+    ipc::listen(tx, ctx_slot.clone(), updated);
+    let relaunch: app::Relaunch = Arc::new(Mutex::new(None));
 
     let mut wgpu_options = egui_wgpu::WgpuConfiguration {
         surface: egui_wgpu::SurfaceConfig::LOW_LATENCY,
@@ -66,12 +71,22 @@ fn main() -> eframe::Result {
         persist_window: false,
         ..Default::default()
     };
-    eframe::run_native(
+    let relaunch_app = relaunch.clone();
+    let result = eframe::run_native(
         "img-ab",
         options,
         Box::new(move |cc| {
             let _ = ctx_slot.set(cc.egui_ctx.clone());
-            Ok(Box::new(app::App::new(cc, args, rx)))
+            Ok(Box::new(app::App::new(cc, args, rx, relaunch_app)))
         }),
-    )
+    );
+    // The window has closed and settings are saved: start the new version.
+    if let Some(paths) = relaunch.lock().unwrap().take()
+        && let Ok(exe) = std::env::current_exe()
+    {
+        let _ = std::process::Command::new(exe).arg(UPDATED_FLAG).args(paths).spawn();
+    }
+    result
 }
+
+const UPDATED_FLAG: &str = "--updated";

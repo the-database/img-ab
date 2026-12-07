@@ -27,13 +27,22 @@ pub fn forward(paths: &[PathBuf]) -> bool {
 }
 
 /// Listen for other instances. Each message is a list of paths (maybe empty:
-/// then the window is only brought to the front).
-pub fn listen(tx: Sender<Vec<PathBuf>>, ctx: Arc<OnceLock<eframe::egui::Context>>) {
-    let Ok(n) = name().to_ns_name::<GenericNamespaced>() else { return };
-    let Ok(listener) = ListenerOptions::new().name(n).create_sync() else { return };
+/// then the window is only brought to the front). With `wait`, keep trying for
+/// a while if another instance still holds the name (one that is closing after
+/// a self-update).
+pub fn listen(tx: Sender<Vec<PathBuf>>, ctx: Arc<OnceLock<eframe::egui::Context>>, wait: bool) {
     std::thread::Builder::new()
         .name("ipc".into())
         .spawn(move || {
+            let Ok(n) = name().to_ns_name::<GenericNamespaced>() else { return };
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(if wait { 15 } else { 0 });
+            let listener = loop {
+                match ListenerOptions::new().name(n.borrow()).create_sync() {
+                    Ok(l) => break l,
+                    Err(_) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(100)),
+                    Err(_) => return,
+                }
+            };
             for conn in listener.incoming().filter_map(Result::ok) {
                 let mut paths = Vec::new();
                 let mut reader = BufReader::new(conn);
