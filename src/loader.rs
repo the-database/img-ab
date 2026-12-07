@@ -110,6 +110,34 @@ impl Decoded {
     }
 }
 
+/// Images decoded before the app is up: the first comparison, started while
+/// the window and the GPU are set up.
+pub struct Predecode {
+    pub rx: Receiver<(PathBuf, LoadResult)>,
+    pub paths: HashSet<PathBuf>,
+}
+
+impl Predecode {
+    pub fn start(paths: Vec<PathBuf>, ctx: Arc<std::sync::OnceLock<eframe::egui::Context>>) -> Self {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        for p in &paths {
+            let (p, tx, ctx) = (p.clone(), tx.clone(), ctx.clone());
+            std::thread::spawn(move || {
+                let r = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decode(&p))) {
+                    Ok(Ok(d)) => LoadResult::Done(Box::new(d)),
+                    Ok(Err(e)) => LoadResult::Failed(e),
+                    Err(_) => LoadResult::Failed("the decoder crashed on this file".into()),
+                };
+                let _ = tx.send((p, r));
+                if let Some(ctx) = ctx.get() {
+                    ctx.request_repaint();
+                }
+            });
+        }
+        Predecode { rx, paths: paths.into_iter().collect() }
+    }
+}
+
 pub enum LoadResult {
     Done(Box<Decoded>),
     Failed(String),
