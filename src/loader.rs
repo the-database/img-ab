@@ -21,7 +21,8 @@ pub enum GpuFormat {
     Rgba16F,
 }
 
-/// Decoded pixels at their original precision, for the pixel readout.
+/// Decoded pixels at their original precision, for the pixel readout and
+/// the clipboard.
 pub enum CpuPixels {
     Gray8(Vec<u8>),
     Rgba8(Vec<u8>),
@@ -50,7 +51,10 @@ impl PixelValue {
 pub struct Decoded {
     pub width: u32,
     pub height: u32,
-    pub pixels: CpuPixels,
+    /// Kept only while the image is in the comparison on screen; dropped once
+    /// uploaded otherwise, since the GPU texture is what is drawn. `decode`
+    /// brings them back when needed.
+    pub pixels: Option<CpuPixels>,
     pub gpu_format: GpuFormat,
     /// Upload bytes when they differ from `pixels` (16-bit and float images).
     pub gpu_bytes: Option<Vec<u8>>,
@@ -64,26 +68,29 @@ impl Decoded {
     pub fn upload_bytes(&self) -> &[u8] {
         match (&self.gpu_bytes, &self.pixels) {
             (Some(b), _) => b,
-            (None, CpuPixels::Rgba8(p)) | (None, CpuPixels::Gray8(p)) => p,
+            (None, Some(CpuPixels::Rgba8(p))) | (None, Some(CpuPixels::Gray8(p))) => p,
             _ => &[],
         }
     }
 
     pub fn cpu_bytes(&self) -> u64 {
         match &self.pixels {
-            CpuPixels::Rgba8(v) | CpuPixels::Gray8(v) => v.len() as u64,
-            CpuPixels::Rgba16(v) => v.len() as u64 * 2,
-            CpuPixels::Rgba32F(v) => v.len() as u64 * 4,
+            None => 0,
+            Some(CpuPixels::Rgba8(v) | CpuPixels::Gray8(v)) => v.len() as u64,
+            Some(CpuPixels::Rgba16(v)) => v.len() as u64 * 2,
+            Some(CpuPixels::Rgba32F(v)) => v.len() as u64 * 4,
         }
     }
 
+    /// The value at (x, y), or None outside the image or while the pixels
+    /// are not in memory.
     pub fn pixel(&self, x: u32, y: u32) -> Option<PixelValue> {
         if x >= self.width || y >= self.height {
             return None;
         }
         let px = y as usize * self.width as usize + x as usize;
         let i = px * 4;
-        Some(match &self.pixels {
+        Some(match self.pixels.as_ref()? {
             CpuPixels::Gray8(v) => PixelValue::U8([v[px], v[px], v[px], 255]),
             CpuPixels::Rgba8(v) => PixelValue::U8([v[i], v[i + 1], v[i + 2], v[i + 3]]),
             CpuPixels::Rgba16(v) => PixelValue::U16([v[i], v[i + 1], v[i + 2], v[i + 3]]),
@@ -91,14 +98,15 @@ impl Decoded {
         })
     }
 
-    /// 8-bit RGBA copy, for the clipboard.
-    pub fn to_rgba8(&self) -> Vec<u8> {
-        match &self.pixels {
+    /// 8-bit RGBA copy, for the clipboard; None while the pixels are not in
+    /// memory.
+    pub fn to_rgba8(&self) -> Option<Vec<u8>> {
+        Some(match self.pixels.as_ref()? {
             CpuPixels::Rgba8(v) => v.clone(),
             CpuPixels::Gray8(v) => v.iter().flat_map(|&g| [g, g, g, 255]).collect(),
             CpuPixels::Rgba16(v) => v.iter().map(|&x| ((x as u32 + 128) / 257) as u8).collect(),
             CpuPixels::Rgba32F(v) => v.iter().map(|&x| (x.clamp(0.0, 1.0) * 255.0 + 0.5) as u8).collect(),
-        }
+        })
     }
 }
 
@@ -230,7 +238,7 @@ pub fn decode(path: &Path) -> Result<Decoded, String> {
     Ok(Decoded {
         width,
         height,
-        pixels,
+        pixels: Some(pixels),
         gpu_format,
         gpu_bytes,
         color: label,
