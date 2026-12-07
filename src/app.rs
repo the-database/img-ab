@@ -9,7 +9,7 @@ use eframe::egui_wgpu;
 
 use crate::export;
 use crate::gpu::{self, Draw, Gpu, GpuImage, Params, ViewCallback};
-use crate::loader::{self, Decoded, LoadResult, Loader};
+use crate::loader::{self, Decoded, LoadResult, Loader, Predecode};
 use crate::scan::{self, Grouping, Session};
 use crate::update::{self, Update};
 use crate::watch::{self, FolderWatch};
@@ -203,10 +203,18 @@ pub struct App {
     pix_tx: Sender<(PathBuf, Result<Decoded, String>)>,
     pix_rx: Receiver<(PathBuf, Result<Decoded, String>)>,
     pix_inflight: HashSet<PathBuf>,
+    /// Decodes started before the app was up (see `Predecode`).
+    predecode: Predecode,
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, args: Vec<PathBuf>, ipc_rx: Receiver<Vec<PathBuf>>, relaunch: Relaunch) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        args: Vec<PathBuf>,
+        ipc_rx: Receiver<Vec<PathBuf>>,
+        relaunch: Relaunch,
+        predecode: Predecode,
+    ) -> Self {
         let render = cc.wgpu_render_state.clone().expect("img-ab needs the wgpu renderer");
         {
             let gpu = Gpu::new(&render.device, &render.queue, render.target_format);
@@ -262,6 +270,7 @@ impl App {
             pix_tx,
             pix_rx,
             pix_inflight: HashSet::new(),
+            predecode,
         };
         if app.prefs.check_updates {
             app.check_for_update(&cc.egui_ctx, false);
@@ -473,8 +482,8 @@ impl App {
                 }
             }
         }
-        let cache = &self.cache;
-        self.loader.want(&order, |p| cache.contains_key(p));
+        let (cache, pre) = (&self.cache, &self.predecode.paths);
+        self.loader.want(&order, |p| cache.contains_key(p) || pre.contains(p));
         self.wanted = order.into_iter().collect();
         self.want_dirty = false;
         // Only the comparison on screen keeps its pixels in RAM; the rest are
@@ -492,7 +501,11 @@ impl App {
     }
 
     fn poll_loader(&mut self) {
-        let results = self.loader.poll();
+        let mut results = self.loader.poll();
+        for (p, r) in self.predecode.rx.try_iter() {
+            self.predecode.paths.remove(&p);
+            results.push((p, r));
+        }
         if results.is_empty() {
             return;
         }
