@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender};
@@ -10,6 +11,7 @@ use crate::export;
 use crate::gpu::{self, Draw, Gpu, GpuImage, Params, ViewCallback};
 use crate::loader::{Decoded, LoadResult, Loader};
 use crate::scan::{self, Grouping, Session};
+use crate::update::{self, Update};
 use crate::watch::{self, FolderWatch};
 
 const COLOR_A: Color32 = Color32::from_rgb(70, 150, 255);
@@ -90,11 +92,12 @@ struct Prefs {
     diff_gain: f32,
     show_list: bool,
     mode: Mode,
+    check_updates: bool,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { show_info: true, nearest: false, checker: true, diff_gain: 4.0, show_list: false, mode: Mode::Overlay }
+        Prefs { show_info: true, nearest: false, checker: true, diff_gain: 4.0, show_list: false, mode: Mode::Overlay, check_updates: true }
     }
 }
 
@@ -128,6 +131,22 @@ struct Coast {
 
 const COAST_TAU: f64 = 0.342;
 const COAST_AMPLITUDE: f32 = 0.25;
+
+enum UpdateMsg {
+    Checked { result: Result<Option<Update>, String>, manual: bool },
+    Applied(Result<(), String>),
+}
+
+enum UpdateState {
+    Idle,
+    Checking,
+    Available(Update),
+    Downloading(Update),
+}
+
+/// After a self-update: the paths to reopen, read by `main` once the window
+/// has closed, when it starts the new executable.
+pub type Relaunch = Arc<Mutex<Option<Vec<PathBuf>>>>;
 
 struct Hover {
     /// Canvas coordinates under the pointer.
@@ -171,10 +190,15 @@ pub struct App {
     watch: Option<FolderWatch>,
     changed: HashSet<PathBuf>,
     changed_at: Option<Instant>,
+    update: UpdateState,
+    update_hidden: bool,
+    update_tx: Sender<UpdateMsg>,
+    update_rx: Receiver<UpdateMsg>,
+    relaunch: Relaunch,
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, args: Vec<PathBuf>, ipc_rx: Receiver<Vec<PathBuf>>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, args: Vec<PathBuf>, ipc_rx: Receiver<Vec<PathBuf>>, relaunch: Relaunch) -> Self {
         let render = cc.wgpu_render_state.clone().expect("img-ab needs the wgpu renderer");
         {
             let gpu = Gpu::new(&render.device, &render.queue, render.target_format);
@@ -185,6 +209,7 @@ impl App {
         visuals.panel_fill = Color32::from_gray(18);
         cc.egui_ctx.set_visuals(visuals);
         let (toast_tx, toast_rx) = crossbeam_channel::unbounded();
+        let (update_tx, update_rx) = crossbeam_channel::unbounded();
         let mut app = App {
             session: Session::from_files(Vec::new()),
             cur: 0,
@@ -220,7 +245,15 @@ impl App {
             watch: None,
             changed: HashSet::new(),
             changed_at: None,
+            update: UpdateState::Idle,
+            update_hidden: false,
+            update_tx,
+            update_rx,
+            relaunch,
         };
+        if app.prefs.check_updates {
+            app.check_for_update(&cc.egui_ctx, false);
+        }
         app.add_paths(args);
         app
     }
@@ -743,6 +776,89 @@ impl App {
     }
 
     // ---------- actions ----------
+
+    // ---------- updates ----------
+
+    fn check_for_update(&mut self, ctx: &egui::Context, manual: bool) {
+        self.update = UpdateState::Checking;
+        let (tx, ctx) = (self.update_tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(UpdateMsg::Checked { result: update::check(), manual });
+            ctx.request_repaint();
+        });
+    }
+
+    fn apply_update(&mut self, ctx: &egui::Context) {
+        let UpdateState::Available(u) = &self.update else { return };
+        let u = u.clone();
+        self.update = UpdateState::Downloading(u.clone());
+        let (tx, ctx) = (self.update_tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(UpdateMsg::Applied(update::apply(&u)));
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll_update(&mut self, ctx: &egui::Context) {
+        while let Ok(msg) = self.update_rx.try_recv() {
+            match msg {
+                UpdateMsg::Checked { result, manual } => {
+                    self.update = UpdateState::Idle;
+                    match result {
+                        Ok(Some(u)) => {
+                            self.update_hidden = false;
+                            self.update = UpdateState::Available(u);
+                        }
+                        Ok(None) if manual => self.toast(format!("img-ab {} is the latest version", update::VERSION)),
+                        Err(e) if manual => self.toast(format!("Couldn't check for updates: {e}")),
+                        _ => {}
+                    }
+                }
+                UpdateMsg::Applied(Ok(())) => {
+                    // Reopen what is open now in the new version.
+                    let paths = if self.session.is_folders() { self.session.folders.clone() } else { self.session.files.clone() };
+                    *self.relaunch.lock().unwrap() = Some(paths);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                UpdateMsg::Applied(Err(e)) => {
+                    self.toast(format!("Update failed: {e}"));
+                    // Offer it again.
+                    if let UpdateState::Downloading(u) = std::mem::replace(&mut self.update, UpdateState::Idle) {
+                        self.update = UpdateState::Available(u);
+                    }
+                }
+            }
+        }
+    }
+
+    fn update_banner(&mut self, ctx: &egui::Context) {
+        let text = match &self.update {
+            UpdateState::Available(u) if !self.update_hidden => format!("img-ab {} is available", u.version),
+            UpdateState::Downloading(u) => format!("Downloading img-ab {}…", u.version),
+            _ => return,
+        };
+        let downloading = matches!(self.update, UpdateState::Downloading(_));
+        egui::Area::new(egui::Id::unique("update"))
+            .anchor(Align2::RIGHT_TOP, [-12.0, 12.0])
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::new().fill(PANEL_BG).inner_margin(egui::Margin::symmetric(12, 8)).corner_radius(8.0).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(text).color(Color32::WHITE));
+                        if downloading {
+                            ui.spinner();
+                        } else {
+                            if ui.button("Update and restart").clicked() {
+                                self.apply_update(ctx);
+                            }
+                            if ui.button("Later").on_hover_text("Right-click the view to update later").clicked() {
+                                self.update_hidden = true;
+                            }
+                        }
+                    });
+                });
+            });
+    }
 
     fn toast(&mut self, msg: impl Into<String>) {
         self.toasts.push((msg.into(), Instant::now()));
@@ -1345,6 +1461,28 @@ impl App {
             self.clear();
             close = true;
         }
+        ui.separator();
+        match &self.update {
+            UpdateState::Available(u) => {
+                if ui.button(format!("Update to img-ab {}", u.version)).clicked() {
+                    self.apply_update(&ctx);
+                    close = true;
+                }
+            }
+            UpdateState::Downloading(u) => {
+                ui.add_enabled(false, egui::Button::new(format!("Downloading img-ab {}…", u.version)));
+            }
+            UpdateState::Checking => {
+                ui.add_enabled(false, egui::Button::new("Checking for updates…"));
+            }
+            UpdateState::Idle => {
+                if ui.button(format!("Check for updates   (img-ab {})", update::VERSION)).clicked() {
+                    self.check_for_update(&ctx, true);
+                    close = true;
+                }
+            }
+        }
+        close |= ui.checkbox(&mut self.prefs.check_updates, "Check for updates at startup").clicked();
         if ui.button("Exit   (Esc)").clicked() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
@@ -1864,6 +2002,7 @@ impl eframe::App for App {
             self.update_wanted();
         }
         self.poll_watch(&ctx);
+        self.poll_update(&ctx);
         self.poll_loader();
         if self.want_dirty {
             self.update_wanted();
@@ -1877,6 +2016,7 @@ impl eframe::App for App {
         self.list_panel(&ctx);
         self.info_overlay(&ctx);
         self.help_window(&ctx);
+        self.update_banner(&ctx);
         self.toasts_ui(&ctx);
         self.update_title(&ctx);
     }

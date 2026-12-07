@@ -2,10 +2,18 @@
 
 Fast desktop image A/B comparison tool. A native rewrite of img-ab in Rust (egui + wgpu).
 
+## Install
+
+Download `img-ab-setup-x64.exe` from the [latest release](https://github.com/the-database/img-ab/releases/latest) and run it. It installs for your user only, with no admin prompt, and adds img-ab to the Start menu and the Send To menu. If the old img-ab (0.0.17 or earlier) is installed, the installer removes it and moves its shortcuts to the new version.
+
+For a portable copy, download `img-ab-windows-x64.exe` and run it from anywhere.
+
+img-ab checks for updates when it starts. When a new version is out, a notice appears in the top right; **Update and restart** installs it and reopens what you had open. Right-click the view to check by hand or to turn the check off.
+
 ## Starting a comparison
 
 - **Drag and drop** images or folders onto the window or onto `img-ab.exe`.
-- **Send To:** press Win+R, run `shell:sendto`, and put a shortcut to `img-ab.exe` there. Then select files or folders and choose Send To > img-ab. A second launch hands its files to the window that's already open.
+- **Send To:** select files or folders and choose Send to > img-ab. The installer adds this; for the portable copy, press Win+R, run `shell:sendto`, and put a shortcut to `img-ab.exe` there. A second launch hands its files to the window that's already open.
 - **Command line:** `img-ab.exe image1.png image2.png ...` or `img-ab.exe folderA folderB ...`
 - **Ctrl+O / Ctrl+Shift+O** open images or folders.
 
@@ -82,3 +90,5 @@ cargo build --release
 ```
 
 `cargo run --release --example make_testset -- <dir>` writes a synthetic test set: several folders with gaps, a 4× upscale, gray, 16-bit, alpha, a corrupt file, and a slow.pics-style folder.
+
+The installer is built with [Inno Setup 6](https://jrsoftware.org/isinfo.php): `ISCC.exe /DAppVersion=0.1.0 installer\img-ab.iss`. To release, set the version in `Cargo.toml` and push a tag `vX.Y.Z`; the release workflow builds a draft release with the installer and the exe.

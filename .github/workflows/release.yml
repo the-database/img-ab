@@ -1,0 +1,63 @@
+name: release
+
+# Push a tag vX.Y.Z (matching Cargo.toml) to build a draft release with the
+# installer and the bare exe (which the in-app updater downloads, and which
+# also runs as a portable copy). Publishing the draft is a manual step.
+# A manual run only builds the files.
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check the tag against Cargo.toml
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          cargo_ver=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"(.*)".*/\1/')
+          [ "$cargo_ver" = "${GITHUB_REF_NAME#v}" ] || { echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml version $cargo_ver"; exit 1; }
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --release
+
+      - name: Build
+        run: cargo build --release
+
+      - name: Build the installer
+        shell: pwsh
+        run: |
+          $ver = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          choco install innosetup -y --no-progress
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=$ver" installer\img-ab.iss
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Copy-Item installer\Output\img-ab-setup-x64.exe img-ab-setup-x64.exe
+          Copy-Item target\release\img-ab.exe img-ab-windows-x64.exe
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: img-ab-windows
+          path: |
+            img-ab-setup-x64.exe
+            img-ab-windows-x64.exe
+
+      - name: Draft the release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v3
+        with:
+          draft: true
+          name: img-ab ${{ github.ref_name }}
+          files: |
+            img-ab-setup-x64.exe
+            img-ab-windows-x64.exe
