@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -118,6 +118,17 @@ enum Slot<'a> {
     Ready(&'a Decoded, &'a GpuImage),
 }
 
+/// Momentum after a drag, as in the original img-ab: the view glides on by
+/// 0.25 × release speed, easing out with a 342 ms time constant.
+struct Coast {
+    start: f64,
+    base: Vec2,
+    amp: Vec2,
+}
+
+const COAST_TAU: f64 = 0.342;
+const COAST_AMPLITUDE: f32 = 0.25;
+
 struct Hover {
     /// Canvas coordinates under the pointer.
     canvas: Vec2,
@@ -155,6 +166,8 @@ pub struct App {
     title: String,
     first_frame: bool,
     last_vp: Vec2,
+    drag_hist: VecDeque<(f64, Pos2)>,
+    coast: Option<Coast>,
     watch: Option<FolderWatch>,
     changed: HashSet<PathBuf>,
     changed_at: Option<Instant>,
@@ -202,6 +215,8 @@ impl App {
             title: String::new(),
             first_frame: true,
             last_vp: Vec2::ZERO,
+            drag_hist: VecDeque::new(),
+            coast: None,
             watch: None,
             changed: HashSet::new(),
             changed_at: None,
@@ -515,6 +530,7 @@ impl App {
     // ---------- view ----------
 
     fn zoom_at(&mut self, p: Vec2, factor: f32) {
+        self.coast = None;
         let new = (self.view.zoom * factor).clamp(0.02, 256.0);
         let k = new / self.view.zoom;
         self.view.off = p - (p - self.view.off) * k;
@@ -534,11 +550,49 @@ impl App {
         self.view.off = self.view.off.round();
     }
 
+    fn start_coast(&mut self, now: f64, ppp: f32) {
+        let hist: Vec<(f64, Pos2)> = self.drag_hist.drain(..).collect();
+        let (Some(&(t1, p1)), Some(&(t0, p0))) = (hist.last(), hist.iter().find(|(t, _)| now - t <= 0.08)) else {
+            return;
+        };
+        // Held still before letting go: no fling.
+        if now - t1 > 0.05 || t1 - t0 < 0.005 {
+            return;
+        }
+        let v = (p1 - p0) / (t1 - t0) as f32;
+        let min_v = 5.0 * ppp;
+        let mut amp = Vec2::new(
+            if v.x.abs() > min_v { v.x * COAST_AMPLITUDE } else { 0.0 },
+            if v.y.abs() > min_v { v.y * COAST_AMPLITUDE } else { 0.0 },
+        );
+        match self.view.fit {
+            Fit::Width => amp.x = 0.0,
+            Fit::Height => amp.y = 0.0,
+            _ => {}
+        }
+        if amp != Vec2::ZERO {
+            self.coast = Some(Coast { start: now, base: self.view.off, amp });
+        }
+    }
+
+    fn step_coast(&mut self, ctx: &egui::Context, now: f64) {
+        let Some(c) = &self.coast else { return };
+        let e = (-(now - c.start) / COAST_TAU).exp() as f32;
+        let rest = c.amp * e;
+        self.view.off = c.base + c.amp - rest;
+        if rest.x.abs() < 0.5 && rest.y.abs() < 0.5 {
+            self.coast = None;
+        } else {
+            ctx.request_repaint();
+        }
+    }
+
     fn tile_size_px(&self) -> Vec2 {
         self.tiles_px.first().map(|r| r.size()).unwrap_or(self.view_rect_px.size())
     }
 
     fn set_fit(&mut self, f: Fit) {
+        self.coast = None;
         self.view.fit = f;
         // Start a fit with the free axis at the top/left.
         match f {
@@ -975,7 +1029,18 @@ impl App {
         // Pointer interaction.
         let pointer = ctx.input(|i| i.pointer.hover_pos()).map(|p| (p.to_vec2() * ppp).to_pos2());
         let tile_under = pointer.and_then(|p| self.tiles_px.iter().position(|t| t.contains(p)));
+        let now = ctx.input(|i| i.time);
+        if resp.drag_started() {
+            self.coast = None;
+            self.drag_hist.clear();
+        }
         if resp.dragged() {
+            if let Some(p) = pointer {
+                self.drag_hist.push_back((now, p));
+                while self.drag_hist.front().is_some_and(|(t, _)| now - t > 0.1) {
+                    self.drag_hist.pop_front();
+                }
+            }
             let d = resp.drag_delta() * ppp;
             match self.view.fit {
                 Fit::Width => self.view.off.y += d.y,
@@ -986,6 +1051,10 @@ impl App {
                 }
             }
         }
+        if resp.drag_stopped() {
+            self.start_coast(now, ppp);
+        }
+        self.step_coast(&ctx, now);
         if resp.hovered()
             && let (Some(p), Some(t)) = (pointer, tile_under)
         {
