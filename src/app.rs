@@ -9,7 +9,7 @@ use eframe::egui_wgpu;
 
 use crate::export;
 use crate::gpu::{self, Draw, Gpu, GpuImage, Params, ViewCallback};
-use crate::loader::{Decoded, LoadResult, Loader};
+use crate::loader::{self, Decoded, LoadResult, Loader};
 use crate::scan::{self, Grouping, Session};
 use crate::update::{self, Update};
 use crate::watch::{self, FolderWatch};
@@ -18,7 +18,10 @@ const COLOR_A: Color32 = Color32::from_rgb(70, 150, 255);
 const COLOR_B: Color32 = Color32::from_rgb(255, 150, 60);
 const PANEL_BG: Color32 = Color32::from_rgba_premultiplied(12, 12, 14, 215);
 const BG_GRAY: f32 = 0.07;
-const CACHE_BUDGET: u64 = 4 << 30;
+/// Images kept after they are no longer wanted (textures plus any RAM copy),
+/// so stepping back a few comparisons is instant. What is wanted now (this
+/// comparison and the next and previous ones) is kept regardless.
+const CACHE_BUDGET: u64 = 512 << 20;
 const LIST_W: f32 = 320.0;
 
 const SHORTCUTS: &[(&str, &str)] = &[
@@ -195,6 +198,11 @@ pub struct App {
     update_tx: Sender<UpdateMsg>,
     update_rx: Receiver<UpdateMsg>,
     relaunch: Relaunch,
+    /// Images decoded again for the pixel readout, after their RAM copy was
+    /// dropped (see `Decoded::pixels`).
+    pix_tx: Sender<(PathBuf, Result<Decoded, String>)>,
+    pix_rx: Receiver<(PathBuf, Result<Decoded, String>)>,
+    pix_inflight: HashSet<PathBuf>,
 }
 
 impl App {
@@ -210,6 +218,7 @@ impl App {
         cc.egui_ctx.set_visuals(visuals);
         let (toast_tx, toast_rx) = crossbeam_channel::unbounded();
         let (update_tx, update_rx) = crossbeam_channel::unbounded();
+        let (pix_tx, pix_rx) = crossbeam_channel::unbounded();
         let mut app = App {
             session: Session::from_files(Vec::new()),
             cur: 0,
@@ -250,6 +259,9 @@ impl App {
             update_tx,
             update_rx,
             relaunch,
+            pix_tx,
+            pix_rx,
+            pix_inflight: HashSet::new(),
         };
         if app.prefs.check_updates {
             app.check_for_update(&cc.egui_ctx, false);
@@ -387,6 +399,15 @@ impl App {
         }
     }
 
+    /// The files of the comparison on screen.
+    fn current_paths(&self) -> HashSet<PathBuf> {
+        self.session
+            .comparisons
+            .get(self.cur)
+            .map(|c| c.items.iter().flatten().map(|it| it.path.clone()).collect())
+            .unwrap_or_default()
+    }
+
     fn item(&self, s: usize) -> Option<&scan::Item> {
         self.session.comparisons.get(self.cur)?.items.get(s)?.as_ref()
     }
@@ -445,7 +466,7 @@ impl App {
         };
         if n > 0 {
             push_cmp(&mut order, self.cur, &[self.a, self.b]);
-            for d in [1isize, -1, 2, 3, -2] {
+            for d in [1isize, -1, 2] {
                 let i = self.cur as isize + d;
                 if i >= 0 && (i as usize) < n {
                     push_cmp(&mut order, i as usize, &[self.a, self.b]);
@@ -456,6 +477,18 @@ impl App {
         self.loader.want(&order, |p| cache.contains_key(p));
         self.wanted = order.into_iter().collect();
         self.want_dirty = false;
+        // Only the comparison on screen keeps its pixels in RAM; the rest are
+        // drawn from their textures alone.
+        let current = self.current_paths();
+        for (p, e) in self.cache.iter_mut() {
+            if let Entry::Ready { img, .. } = e
+                && img.pixels.is_some()
+                && !current.contains(p)
+            {
+                img.pixels = None;
+            }
+        }
+        self.evict();
     }
 
     fn poll_loader(&mut self) {
@@ -463,6 +496,7 @@ impl App {
         if results.is_empty() {
             return;
         }
+        let current = self.current_paths();
         for (p, r) in results {
             match r {
                 LoadResult::Done(mut d) => {
@@ -474,6 +508,9 @@ impl App {
                     match up {
                         Ok(g) => {
                             d.gpu_bytes = None;
+                            if !current.contains(&p) {
+                                d.pixels = None;
+                            }
                             self.cache.insert(p, Entry::Ready { img: d, gpu: g, last: self.tick });
                         }
                         Err(e) => {
@@ -492,6 +529,49 @@ impl App {
             }
         }
         self.evict();
+    }
+
+    /// Decode again, in the background, the images under the pointer whose
+    /// pixels are not in memory, so the readout can show their values.
+    fn request_pixels(&mut self, ctx: &egui::Context) {
+        let Some(h) = &self.hover else { return };
+        let sources = match self.prefs.mode {
+            Mode::Slider | Mode::Diff => vec![self.a, self.b],
+            _ => vec![h.source],
+        };
+        for s in sources {
+            let Some(it) = self.item(s) else { continue };
+            let p = it.path.clone();
+            let missing = matches!(self.cache.get(&p), Some(Entry::Ready { img, .. }) if img.pixels.is_none());
+            if !missing || self.pix_inflight.contains(&p) {
+                continue;
+            }
+            self.pix_inflight.insert(p.clone());
+            let (tx, ctx) = (self.pix_tx.clone(), ctx.clone());
+            std::thread::spawn(move || {
+                let r = std::panic::catch_unwind(|| loader::decode(&p)).unwrap_or_else(|_| Err("decoder crashed".into()));
+                let _ = tx.send((p, r));
+                ctx.request_repaint();
+            });
+        }
+    }
+
+    fn poll_pixels(&mut self) {
+        let current = self.current_paths();
+        for (p, r) in self.pix_rx.try_iter() {
+            self.pix_inflight.remove(&p);
+            let Ok(d) = r else { continue };
+            if !current.contains(&p) {
+                continue;
+            }
+            // The same image still: a file rewritten meanwhile was reloaded.
+            if let Some(Entry::Ready { img, .. }) = self.cache.get_mut(&p)
+                && img.pixels.is_none()
+                && (img.width, img.height, img.file_size) == (d.width, d.height, d.file_size)
+            {
+                img.pixels = d.pixels;
+            }
+        }
     }
 
     /// Apply folder changes once they settle (writes come in bursts).
@@ -894,11 +974,26 @@ impl App {
     }
 
     fn copy_clipboard(&mut self, ctx: &egui::Context) {
-        let Some((d, _)) = self.ready(self.a) else {
+        let (Some((d, _)), Some(it)) = (self.ready(self.a), self.item(self.a)) else {
             self.toast("Image A is not loaded");
             return;
         };
-        export::copy_to_clipboard(d.width, d.height, d.to_rgba8(), self.toast_tx.clone(), ctx.clone());
+        if let Some(px) = d.to_rgba8() {
+            export::copy_to_clipboard(d.width, d.height, px, self.toast_tx.clone(), ctx.clone());
+            return;
+        }
+        // Its pixels aren't in memory: read the file again.
+        let (p, toast, ctx) = (it.path.clone(), self.toast_tx.clone(), ctx.clone());
+        std::thread::spawn(move || match loader::decode(&p) {
+            Ok(d) => {
+                let px = d.to_rgba8().unwrap_or_default();
+                export::copy_to_clipboard(d.width, d.height, px, toast, ctx);
+            }
+            Err(e) => {
+                let _ = toast.send(format!("Clipboard failed: {e}"));
+                ctx.request_repaint();
+            }
+        });
     }
 
     fn capture(&mut self, ctx: &egui::Context, native: bool) {
@@ -1777,8 +1872,13 @@ impl App {
             }
             let x = (h.canvas.x * d.width as f32 / sz.x) as u32;
             let y = (h.canvas.y * d.height as f32 / sz.y) as u32;
-            let v = d.pixel(x, y)?;
-            Some((x, y, v.format(d.has_alpha)))
+            let v = match d.pixel(x, y) {
+                Some(v) => v.format(d.has_alpha),
+                // Being read again (`request_pixels`).
+                None if d.pixels.is_none() => "…".to_string(),
+                None => return None,
+            };
+            Some((x, y, v))
         };
         let mut parts = Vec::new();
         match self.prefs.mode {
@@ -2008,6 +2108,8 @@ impl eframe::App for App {
             self.update_wanted();
         }
         self.touch_current();
+        self.poll_pixels();
+        self.request_pixels(&ctx);
 
         egui::CentralPanel::default().frame(egui::Frame::new().fill(Color32::from_gray(18))).show(ui, |ui| {
             self.view_ui(ui);
