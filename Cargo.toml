@@ -17,6 +17,7 @@ rayon = "1.12.0"
 crossbeam-channel = "0.5.17"
 bytemuck = { version = "1.25.2", features = ["derive"] }
 serde = { version = "1.0.229", features = ["derive"] }
+ron = "0.12.3"
 rfd = "0.18.0"
 arboard = { version = "3.7.0", default-features = false, features = ["image-data"] }
 interprocess = "2.4.11"

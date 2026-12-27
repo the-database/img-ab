@@ -11,6 +11,7 @@ use crate::export;
 use crate::gpu::{self, Draw, Gpu, GpuImage, Params, ViewCallback};
 use crate::loader::{self, Decoded, LoadResult, Loader, Predecode};
 use crate::scan::{self, Grouping, Session};
+use crate::state::{self, Placement, Recent};
 use crate::update::{self, Update};
 use crate::watch::{self, FolderWatch};
 
@@ -86,6 +87,17 @@ enum Fit {
     Window,
 }
 
+/// How a new comparison is first shown: the last zoom the user picked.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
+enum StartZoom {
+    /// Nothing picked yet: 100% if that fits, else fit to window.
+    Auto,
+    Actual,
+    Width,
+    Height,
+    Window,
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 struct Prefs {
@@ -96,11 +108,36 @@ struct Prefs {
     show_list: bool,
     mode: Mode,
     check_updates: bool,
+    fullscreen: bool,
+    start_zoom: StartZoom,
+    /// The last choice between matching folders by name and by position.
+    matching: Option<Grouping>,
 }
+
+/// The saved folder matching, for use before the app is up.
+pub fn saved_matching() -> Option<Grouping> {
+    state::read_early::<Prefs>(PREFS_KEY)?.matching
+}
+
+const PREFS_KEY: &str = "prefs";
+const RECENT_KEY: &str = "recent";
+/// Changes are saved this soon, so a crash doesn't lose them.
+const SAVE_AFTER: Duration = Duration::from_secs(2);
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { show_info: true, nearest: false, checker: true, diff_gain: 4.0, show_list: false, mode: Mode::Overlay, check_updates: true }
+        Prefs {
+            show_info: true,
+            nearest: false,
+            checker: true,
+            diff_gain: 4.0,
+            show_list: false,
+            mode: Mode::Overlay,
+            check_updates: true,
+            fullscreen: true,
+            start_zoom: StartZoom::Auto,
+            matching: None,
+        }
     }
 }
 
@@ -164,6 +201,11 @@ pub struct App {
     a: usize,
     b: usize,
     prefs: Prefs,
+    placement: Option<Placement>,
+    /// When a frame is needed for the latest change to be saved.
+    save_by: Option<Instant>,
+    /// Newest first. The first one is the open comparison, if there is one.
+    recent: Vec<Recent>,
     view: View,
     fresh_view: bool,
     split: f32,
@@ -220,7 +262,9 @@ impl App {
             let gpu = Gpu::new(&render.device, &render.queue, render.target_format);
             render.renderer.write().callback_resources.insert(gpu);
         }
-        let prefs: Prefs = cc.storage.and_then(|s| eframe::get_value(s, "prefs")).unwrap_or_default();
+        let prefs: Prefs = cc.storage.and_then(|s| eframe::get_value(s, PREFS_KEY)).unwrap_or_default();
+        let placement = cc.storage.and_then(|s| eframe::get_value(s, state::WINDOW_KEY));
+        let recent = cc.storage.and_then(|s| eframe::get_value(s, RECENT_KEY)).unwrap_or_default();
         let mut visuals = egui::Visuals::dark();
         visuals.panel_fill = Color32::from_gray(18);
         cc.egui_ctx.set_visuals(visuals);
@@ -233,6 +277,9 @@ impl App {
             a: 0,
             b: 0,
             prefs,
+            placement,
+            save_by: None,
+            recent,
             view: View { zoom: 1.0, off: Vec2::ZERO, fit: Fit::Window },
             fresh_view: true,
             split: 0.5,
@@ -285,7 +332,7 @@ impl App {
         if paths.is_empty() {
             return;
         }
-        match scan::add_paths(&self.session, paths) {
+        match scan::add_paths(&self.session, paths, self.prefs.matching) {
             Some(s) => {
                 // A drop of the other kind starts a new comparison: reset the view.
                 let replaced = s.is_folders() != self.session.is_folders() || self.session.is_empty();
@@ -297,8 +344,55 @@ impl App {
         }
     }
 
+    /// Note the open comparison and where it is at in the recent ones.
+    fn remember(&mut self, replace_first: bool) {
+        if let Some(r) = Recent::of(&self.session, self.cur, self.a, self.b) {
+            state::remember(&mut self.recent, r, replace_first);
+        }
+    }
+
+    fn open_recent(&mut self, r: Recent) {
+        let Some(s) = r.open() else {
+            self.toast(format!("Couldn't open {}: no images there any more", r.label));
+            return;
+        };
+        self.set_session(s, false);
+        let find = |name: &str| self.session.sources.iter().position(|s| s.name == name);
+        if let (Some(a), Some(b)) = (find(&r.a), find(&r.b)) {
+            (self.a, self.b) = (a, b);
+        }
+        let last = self.session.comparisons.len() - 1;
+        self.cur = self.session.find_key(&r.key).unwrap_or(r.index.min(last));
+        self.announce(0);
+    }
+
+    /// The recent comparisons that aren't open now, as buttons.
+    fn recent_buttons(&mut self, ui: &mut egui::Ui) -> bool {
+        let mut pick = None;
+        for r in &self.recent[self.first_closed_recent()..] {
+            let mut job = egui::text::LayoutJob::default();
+            let font = egui::FontId::proportional(14.0);
+            job.append(&r.label, 0.0, egui::TextFormat::simple(font.clone(), Color32::from_gray(215)));
+            job.append(&r.place(), 16.0, egui::TextFormat::simple(font, Color32::from_gray(120)));
+            let paths = r.paths.iter().take(12).map(|p| p.display().to_string()).collect::<Vec<_>>().join("\n");
+            if ui.add(egui::Button::new(job).truncate()).on_hover_text(paths).clicked() {
+                pick = Some(r.clone());
+            }
+        }
+        let picked = pick.is_some();
+        if let Some(r) = pick {
+            self.open_recent(r);
+        }
+        picked
+    }
+
+    fn first_closed_recent(&self) -> usize {
+        usize::from(!self.session.is_empty()).min(self.recent.len())
+    }
+
     fn set_session(&mut self, s: Session, keep: bool) {
         let was_empty = self.session.is_empty();
+        self.remember(true);
         let key = self.session.comparisons.get(self.cur).map(|c| c.key.clone());
         let name_a = self.session.sources.get(self.a).map(|s| s.name.clone());
         let name_b = self.session.sources.get(self.b).map(|s| s.name.clone());
@@ -327,6 +421,7 @@ impl App {
         }
         self.want_dirty = true;
         self.list_scroll_to = true;
+        self.remember(keep && !was_empty);
     }
 
     /// Say what a drop did, so adding to an open comparison is never silent.
@@ -392,6 +487,9 @@ impl App {
     }
 
     fn set_grouping(&mut self, g: Grouping) {
+        if matches!(g, Grouping::ByName | Grouping::ByIndex) {
+            self.prefs.matching = Some(g);
+        }
         if g != self.session.grouping {
             let s = self.session.regroup(g);
             self.set_session(s, true);
@@ -728,6 +826,19 @@ impl App {
         }
     }
 
+    /// A zoom the user picked, as opposed to a double-click's quick look: new
+    /// comparisons start with it too.
+    fn pick_zoom(&mut self, z: StartZoom) {
+        self.prefs.start_zoom = z;
+        match z {
+            StartZoom::Auto => {}
+            StartZoom::Actual => self.zoom_100(),
+            StartZoom::Width => self.set_fit(Fit::Width),
+            StartZoom::Height => self.set_fit(Fit::Height),
+            StartZoom::Window => self.set_fit(Fit::Window),
+        }
+    }
+
     fn apply_fit(&mut self, vp: Vec2, canvas: Vec2) {
         if canvas.x <= 0.0 || canvas.y <= 0.0 || vp.x <= 0.0 || vp.y <= 0.0 {
             return;
@@ -741,12 +852,13 @@ impl App {
         }
         if self.fresh_view && !self.comparison_loading() {
             self.fresh_view = false;
-            if canvas.x <= vp.x && canvas.y <= vp.y {
-                self.view.zoom = 1.0;
-                self.view.fit = Fit::Free;
-                self.view.off = ((vp - canvas) * 0.5).round();
-            } else {
-                self.view.fit = Fit::Window;
+            let fits = canvas.x <= vp.x && canvas.y <= vp.y;
+            match self.prefs.start_zoom {
+                StartZoom::Width => self.set_fit(Fit::Width),
+                StartZoom::Height => self.set_fit(Fit::Height),
+                StartZoom::Auto if fits => self.start_at_100(vp, canvas),
+                StartZoom::Actual => self.start_at_100(vp, canvas),
+                StartZoom::Auto | StartZoom::Window => self.set_fit(Fit::Window),
             }
         }
         let axis = |off: f32, vp: f32, content: f32| {
@@ -775,6 +887,12 @@ impl App {
                 v.off.y = v.off.y.clamp(vp.y * 0.1 - c.y, vp.y * 0.9);
             }
         }
+    }
+
+    fn start_at_100(&mut self, vp: Vec2, canvas: Vec2) {
+        self.view.zoom = 1.0;
+        self.view.fit = Fit::Free;
+        self.view.off = ((vp - canvas) * 0.5).round();
     }
 
     fn grid_tiles(rect: Rect, n: usize, aspect: f32) -> Vec<Rect> {
@@ -1110,8 +1228,9 @@ impl App {
         }
     }
 
-    fn toggle_fullscreen(ctx: &egui::Context) {
+    fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
         let fs = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+        self.prefs.fullscreen = !fs;
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fs));
     }
 
@@ -1191,12 +1310,12 @@ impl App {
                 Key::A => self.prefs.mode = if self.prefs.mode == Mode::Slider { Mode::Overlay } else { Mode::Slider },
                 Key::X => self.toggle_mode(Mode::Diff),
                 Key::G => self.toggle_mode(Mode::Grid),
-                Key::Q => self.zoom_100(),
+                Key::Q => self.pick_zoom(StartZoom::Actual),
                 Key::W => self.zoom_center(2.0 / 3.0),
                 Key::E => self.zoom_center(1.5),
-                Key::R => self.set_fit(Fit::Width),
-                Key::T => self.set_fit(Fit::Height),
-                Key::Z => self.set_fit(Fit::Window),
+                Key::R => self.pick_zoom(StartZoom::Width),
+                Key::T => self.pick_zoom(StartZoom::Height),
+                Key::Z => self.pick_zoom(StartZoom::Window),
                 Key::Y => self.prefs.nearest = !self.prefs.nearest,
                 Key::K => self.prefs.checker = !self.prefs.checker,
                 Key::OpenBracket => self.prefs.diff_gain = (self.prefs.diff_gain / 2.0).max(1.0),
@@ -1204,7 +1323,7 @@ impl App {
                 Key::S => self.capture(ctx, m.shift),
                 Key::D if m.shift => self.copy_current(ctx),
                 Key::D => self.copy_all(ctx),
-                Key::F | Key::F11 => Self::toggle_fullscreen(ctx),
+                Key::F | Key::F11 => self.toggle_fullscreen(ctx),
                 Key::F5 => self.rescan(),
                 Key::Delete => self.remove_source(self.a),
                 Key::C => self.clear(),
@@ -1423,6 +1542,15 @@ impl App {
         );
         ui.add_space(24.0);
         egui::ScrollArea::vertical().max_height(ui.available_height()).show(ui, |ui| {
+            if !self.recent.is_empty() {
+                ui.label(RichText::new("Recent").size(16.0).strong());
+                ui.add_space(4.0);
+                ui.scope(|ui| {
+                    ui.set_max_width(ui.available_width().min(760.0));
+                    self.recent_buttons(ui);
+                });
+                ui.add_space(24.0);
+            }
             egui::Grid::new("welcome_keys").num_columns(2).spacing([24.0, 6.0]).show(ui, |ui| {
                 for (k, d) in SHORTCUTS {
                     ui.label(RichText::new(*k).monospace().color(Color32::from_gray(210)));
@@ -1450,24 +1578,24 @@ impl App {
             close = true;
         }
         if ui.radio(self.view.fit == Fit::Free && (self.view.zoom - 1.0).abs() < 1e-3, "100% zoom   (Q)").clicked() {
-            self.zoom_100();
+            self.pick_zoom(StartZoom::Actual);
             close = true;
         }
         if ui.radio(self.view.fit == Fit::Width, "Fit to width   (R)").clicked() {
-            self.set_fit(Fit::Width);
+            self.pick_zoom(StartZoom::Width);
             close = true;
         }
         if ui.radio(self.view.fit == Fit::Height, "Fit to height   (T)").clicked() {
-            self.set_fit(Fit::Height);
+            self.pick_zoom(StartZoom::Height);
             close = true;
         }
         if ui.radio(self.view.fit == Fit::Window, "Fit to window   (Z)").clicked() {
-            self.set_fit(Fit::Window);
+            self.pick_zoom(StartZoom::Window);
             close = true;
         }
         let mut fs = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
         if ui.checkbox(&mut fs, "Fullscreen   (F)").clicked() {
-            Self::toggle_fullscreen(&ctx);
+            self.toggle_fullscreen(&ctx);
             close = true;
         }
         let mut smooth = !self.prefs.nearest;
@@ -1556,6 +1684,20 @@ impl App {
         if ui.button("Open folders…   (Ctrl+Shift+O)").clicked() {
             ui.close();
             self.open_dialog(true);
+        }
+        if self.recent.len() > self.first_closed_recent() {
+            ui.menu_button("Open recent", |ui| {
+                ui.set_width(560.0);
+                if self.recent_buttons(ui) {
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button("Clear this list").clicked() {
+                    let open = self.first_closed_recent();
+                    self.recent.truncate(open);
+                    ui.close();
+                }
+            });
         }
         if ui.button("Re-read from disk   (F5)").clicked() {
             self.rescan();
@@ -2101,9 +2243,25 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         self.tick += 1;
         if self.first_frame {
-            // Like img-ab: start fullscreen (F toggles).
+            // On the monitor the window was restored to.
             self.first_frame = false;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+            if self.prefs.fullscreen {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+            }
+        }
+        let placement = Placement::track(self.placement, &ctx);
+        if placement != self.placement || ctx.input(|i| !i.events.is_empty()) {
+            self.placement = placement;
+            self.save_by = Some(Instant::now() + SAVE_AFTER + Duration::from_millis(100));
+        }
+        // eframe saves after a frame, so make sure there is one. Ask on every
+        // frame until then: egui forgets a delayed repaint when another frame
+        // comes first.
+        if let Some(t) = self.save_by {
+            match t.checked_duration_since(Instant::now()) {
+                Some(wait) => ctx.request_repaint_after(wait),
+                None => self.save_by = None,
+            }
         }
         while let Ok(paths) = self.ipc_rx.try_recv() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -2137,7 +2295,16 @@ impl eframe::App for App {
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
-        eframe::set_value(storage, "prefs", &self.prefs);
+        self.remember(true);
+        eframe::set_value(storage, PREFS_KEY, &self.prefs);
+        eframe::set_value(storage, RECENT_KEY, &self.recent);
+        if let Some(p) = &self.placement {
+            eframe::set_value(storage, state::WINDOW_KEY, p);
+        }
+    }
+
+    fn auto_save_interval(&self) -> Duration {
+        SAVE_AFTER
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {

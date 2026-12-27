@@ -6,6 +6,7 @@ mod gpu;
 mod ipc;
 mod loader;
 mod scan;
+mod state;
 mod update;
 mod watch;
 
@@ -60,7 +61,10 @@ fn main() -> eframe::Result {
         viewport,
         renderer: eframe::Renderer::Wgpu,
         wgpu_options,
+        // The app saves the window placement itself (see `state::Placement`);
+        // eframe restores it.
         persist_window: false,
+        persistence_path: state::settings_file(),
         ..Default::default()
     };
     let relaunch_app = relaunch.clone();
@@ -88,7 +92,7 @@ fn first_comparison(args: &[PathBuf]) -> Vec<PathBuf> {
     if args.is_empty() {
         return Vec::new();
     }
-    scan::add_paths(&scan::Session::from_files(Vec::new()), args.to_vec())
+    scan::add_paths(&scan::Session::from_files(Vec::new()), args.to_vec(), app::saved_matching())
         .and_then(|s| s.comparisons.first().map(|c| c.items.iter().flatten().map(|i| i.path.clone()).collect()))
         .unwrap_or_default()
 }

@@ -1422,6 +1422,7 @@ dependencies = [
  "notify",
  "rayon",
  "rfd",
+ "ron",
  "self-replace",
  "serde",
  "ureq",
