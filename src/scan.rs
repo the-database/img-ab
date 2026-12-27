@@ -88,7 +88,7 @@ pub fn list_images(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Grouping {
     /// Loose files: one comparison holding every file.
     Files,
@@ -266,7 +266,9 @@ impl Session {
 /// Add dropped paths to the current session, like img-ab: folders add
 /// folders to a folder session, files add files to a file session; a drop of
 /// the other kind starts over. A mixed drop expands folders into their files.
-pub fn add_paths(current: &Session, paths: Vec<PathBuf>) -> Option<Session> {
+/// `matching` is how the user last chose to match folders; it applies when the
+/// session has no such choice of its own yet.
+pub fn add_paths(current: &Session, paths: Vec<PathBuf>, matching: Option<Grouping>) -> Option<Session> {
     let paths: Vec<PathBuf> = paths.into_iter().filter(|p| p.exists()).collect();
     if paths.is_empty() {
         return None;
@@ -275,8 +277,15 @@ pub fn add_paths(current: &Session, paths: Vec<PathBuf>) -> Option<Session> {
     if all_dirs {
         let mut folders = if current.is_folders() { current.folders.clone() } else { Vec::new() };
         folders.extend(paths);
-        let prefer = current.is_folders().then_some(current.grouping);
-        return Some(Session::from_folders(folders, prefer));
+        if current.folders.len() > 1 {
+            return Some(Session::from_folders(folders, Some(current.grouping)));
+        }
+        let s = Session::from_folders(folders, matching);
+        // Matching by name is no use when no name is shared.
+        if s.grouping == Grouping::ByName && !s.comparisons.iter().any(|c| c.items.iter().flatten().count() > 1) {
+            return Some(Session::from_folders(s.folders, None));
+        }
+        return Some(s);
     }
     let mut files = if !current.is_folders() { current.files.clone() } else { Vec::new() };
     for p in paths {

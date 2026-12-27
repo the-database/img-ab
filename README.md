@@ -37,6 +37,14 @@ When matching by position and the file names differ, the navigator shows a warni
 
 Images are scaled to the tallest image's height, so a 1× source lines up with a 4× output. 100% zoom means one image pixel per physical screen pixel.
 
+## What it remembers
+
+- Whether it was fullscreen, and where the window was, including the monitor. If that monitor is gone, the window opens on one that's there.
+- The view mode, sampling, checkerboard, difference gain, and which panels are shown.
+- The last zoom you picked with `Q`, `R`, `T` or `Z`: new comparisons start with it.
+- Whether you last matched folders by name or by position. Folders that share no file names are still matched by position.
+- The last 10 comparisons, listed on the empty screen and under **Open recent** in the right-click menu. Opening one returns to the image, A/B choice and matching you left it with. **Clear this list** in the same menu removes them.
+
 ## Keys
 
 Press `H` in the app for this list.

@@ -10,7 +10,11 @@ use interprocess::local_socket::{GenericNamespaced, ListenerOptions, Stream, pre
 
 fn name() -> String {
     let user = std::env::var("USERNAME").or_else(|_| std::env::var("USER")).unwrap_or_default();
-    format!("img-ab-rs-{user}.sock")
+    match crate::state::data_dir_override() {
+        // A test run: keep clear of the window that is in use.
+        Some(_) => format!("img-ab-rs-{user}-test.sock"),
+        None => format!("img-ab-rs-{user}.sock"),
+    }
 }
 
 /// Send `paths` to a running instance. Returns false when there is none.
